@@ -142,7 +142,6 @@ def parse_transactions(tran_list_text: str) -> list[Transaction]:
 def parse_statement_block(block: str, kind: str) -> AccountStatement:
     stmt = AccountStatement(kind=kind)
 
-    # Top-level statement fields (outside BANKTRANLIST to avoid picking up nested tags)
     header_part = re.split(r"<BANKTRANLIST\b", block, maxsplit=1, flags=re.IGNORECASE)[0]
     header_fields = extract_leaf_tags(header_part)
     stmt.currency = header_fields.get("CURDEF", "")
@@ -190,7 +189,6 @@ def parse_ofx_file(filepath: Path) -> list[AccountStatement]:
     for cc_block in extract_blocks(text, "CCSTMTRS"):
         statements.append(parse_statement_block(cc_block, kind="Credit Card"))
 
-    # Fallback if file only contains <STMTTRN> elements without standard wrappers
     if not statements:
         txs = parse_transactions(text)
         if txs:
@@ -212,6 +210,7 @@ class OFXViewerApp:
         self.row_to_tx: dict[str, Transaction] = {}
         self.sort_col: str = "date"
         self.sort_reverse: bool = True
+        self.status_after_id: str | None = None
 
         self._build_ui()
         self._bind_shortcuts()
@@ -225,6 +224,11 @@ class OFXViewerApp:
         toolbar.pack(fill=tk.X)
 
         ttk.Button(toolbar, text="Open OFX File...", command=self.open_file_dialog).pack(side=tk.LEFT)
+        self.copy_name_btn = ttk.Button(
+            toolbar, text="Copy Name", command=self.copy_selected_name, state=tk.DISABLED
+        )
+        self.copy_name_btn.pack(side=tk.LEFT, padx=(8, 0))
+
         self.export_btn = ttk.Button(
             toolbar, text="Export CSV...", command=self.export_csv, state=tk.DISABLED
         )
@@ -299,8 +303,16 @@ class OFXViewerApp:
         self.showing_label = ttk.Label(filter_bar, text="", foreground="#555555")
         self.showing_label.pack(side=tk.RIGHT)
 
+        # Bottom status bar (packed before table_frame so it stays pinned at bottom)
+        status_bar = ttk.Frame(self.root, padding=(10, 0, 10, 6))
+        status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.status_var = tk.StringVar(
+            value="Tip: Right-click a row or press Ctrl+C / Cmd+C to copy Name / Payee."
+        )
+        ttk.Label(status_bar, textvariable=self.status_var, foreground="#555555").pack(side=tk.LEFT)
+
         # Transactions Treeview
-        table_frame = ttk.Frame(self.root, padding=(10, 0, 10, 10))
+        table_frame = ttk.Frame(self.root, padding=(10, 0, 10, 6))
         table_frame.pack(fill=tk.BOTH, expand=True)
 
         columns = ("date", "type", "name", "memo", "amount", "fitid")
@@ -331,11 +343,100 @@ class OFXViewerApp:
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
+        # Context menu for copying fields
+        self.context_menu = tk.Menu(self.root, tearoff=0)
+        self.context_menu.add_command(label="Copy Name / Payee", command=self.copy_selected_name)
+        self.context_menu.add_command(label="Copy Memo", command=self.copy_selected_memo)
+        self.context_menu.add_command(label="Copy Amount", command=self.copy_selected_amount)
+        self.context_menu.add_separator()
+        self.context_menu.add_command(
+            label="View Details...", command=lambda: self._show_tx_details()
+        )
+
         self.tree.bind("<Double-1>", self._show_tx_details)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-o>", lambda _: self.open_file_dialog())
         self.root.bind("<Command-o>", lambda _: self.open_file_dialog())
+
+        # Bind copy shortcuts directly on the Treeview so Search Entry copy still works normally
+        self.tree.bind("<Control-c>", lambda _: self.copy_selected_name())
+        self.tree.bind("<Command-c>", lambda _: self.copy_selected_name())
+
+        if sys.platform == "darwin":
+            self.tree.bind("<Button-2>", self._show_context_menu)
+            self.tree.bind("<Control-Button-1>", self._show_context_menu)
+        else:
+            self.tree.bind("<Button-3>", self._show_context_menu)
+
+    def _set_status(self, message: str, duration_ms: int = 4000) -> None:
+        if self.status_after_id is not None:
+            self.root.after_cancel(self.status_after_id)
+            self.status_after_id = None
+        self.status_var.set(message)
+        if duration_ms > 0:
+            self.status_after_id = self.root.after(
+                duration_ms,
+                lambda: self.status_var.set(
+                    "Tip: Right-click a row or press Ctrl+C / Cmd+C to copy Name / Payee."
+                ),
+            )
+
+    def _get_selected_tx(self) -> Transaction | None:
+        selected = self.tree.selection()
+        if not selected:
+            return None
+        return self.row_to_tx.get(selected[0])
+
+    def _on_tree_select(self, _event: tk.Event) -> None:
+        tx = self._get_selected_tx()
+        state = tk.NORMAL if (tx and tx.name) else tk.DISABLED
+        self.copy_name_btn.config(state=state)
+
+    def _show_context_menu(self, event: tk.Event) -> None:
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        self.tree.selection_set(row_id)
+        self.tree.focus(row_id)
+
+        tx = self.row_to_tx.get(row_id)
+        if not tx:
+            return
+
+        self.context_menu.entryconfig("Copy Name / Payee", state=tk.NORMAL if tx.name else tk.DISABLED)
+        self.context_menu.entryconfig("Copy Memo", state=tk.NORMAL if tx.memo else tk.DISABLED)
+
+        try:
+            self.context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.context_menu.grab_release()
+
+    def _copy_to_clipboard(self, text: str, label: str) -> None:
+        if not text:
+            self._set_status(f"Nothing to copy ({label} is empty).")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        preview = text if len(text) <= 45 else text[:42] + "..."
+        self._set_status(f'Copied {label}: "{preview}"')
+
+    def copy_selected_name(self) -> None:
+        tx = self._get_selected_tx()
+        if tx:
+            self._copy_to_clipboard(tx.name, "Name / Payee")
+
+    def copy_selected_memo(self) -> None:
+        tx = self._get_selected_tx()
+        if tx:
+            self._copy_to_clipboard(tx.memo, "Memo")
+
+    def copy_selected_amount(self) -> None:
+        tx = self._get_selected_tx()
+        if tx:
+            self._copy_to_clipboard(f"{tx.amount:.2f}", "Amount")
 
     def open_file_dialog(self) -> None:
         filepath = filedialog.askopenfilename(
@@ -449,6 +550,7 @@ class OFXViewerApp:
     def _populate_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         self.row_to_tx.clear()
+        self.copy_name_btn.config(state=tk.DISABLED)
 
         key_funcs = {
             "date": lambda t: t.dtposted_raw,
@@ -478,17 +580,14 @@ class OFXViewerApp:
         total = len(self.current_statement.transactions) if self.current_statement else 0
         self.showing_label.config(text=f"Showing {len(sorted_txs)} of {total} transactions")
 
-    def _show_tx_details(self, _event: tk.Event) -> None:
-        selected = self.tree.selection()
-        if not selected:
-            return
-        tx = self.row_to_tx.get(selected[0])
+    def _show_tx_details(self, _event: tk.Event | None = None) -> None:
+        tx = self._get_selected_tx()
         if not tx:
             return
 
         win = tk.Toplevel(self.root)
         win.title("Transaction Details")
-        win.geometry("460x340")
+        win.geometry("460x350")
         win.transient(self.root)
 
         frame = ttk.Frame(win, padding=14)
@@ -519,9 +618,17 @@ class OFXViewerApp:
             )
             row_idx += 1
 
-        ttk.Button(frame, text="Close", command=win.destroy).grid(
-            row=row_idx, column=0, columnspan=2, pady=(14, 0)
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=row_idx, column=0, columnspan=2, pady=(14, 0))
+
+        copy_btn = ttk.Button(
+            btn_frame,
+            text="Copy Name",
+            command=lambda: self._copy_to_clipboard(tx.name, "Name / Payee"),
+            state=tk.NORMAL if tx.name else tk.DISABLED,
         )
+        copy_btn.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btn_frame, text="Close", command=win.destroy).pack(side=tk.LEFT)
 
     def export_csv(self) -> None:
         if not self.filtered_transactions:
